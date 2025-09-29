@@ -1,74 +1,77 @@
+#!/usr/bin/env python3
+import rospy
+from sensor_msgs.msg import Image
+from cv_bridge import CvBridge
 import cv2
-import re
 import pytesseract
-from PIL import Image
-import numpy as np
-from mss import mss
+import re
 from ultralytics import YOLO
 
-
 my_dict = []
-counter = 1 
-# 設定 Tesseract 路徑
-pytesseract.pytesseract.tesseract_cmd = r"C:\Program Files\Tesseract-OCR\tesseract.exe"
-
-# 載入 YOLO 模型
-model = YOLO("best.pt")
-
-# 設定螢幕截圖參數
-sct = mss()
-monitor = sct.monitors[1]  # 自行調整範圍
-
-def add_dict(text):
-    out = re.sub(r'[^A-Z0-9-]', '', text)
-    if re.match(r'^[A-Z].*[A-Z0-9]$', out):  
-        my_dict.append(out)
-        find = my_dict.count(out)
-        if find >2:
-            print(out)
-
-def detect_and_display():
-    while True:
-        # 截取螢幕
-        screenshot = sct.grab(monitor)
-        img = np.array(screenshot)
-
-        # OpenCV 顏色順序是 BGR，需要轉成 RGB
-        img_rgb = cv2.cvtColor(img, cv2.COLOR_RGBA2RGB)
-
-        # 進行物件偵測
-        results = model.predict(source=img_rgb, conf=0.5, verbose=False)
-
-        # 取得檢測框的座標
-        for result in results[0].boxes:
-            # 獲取每個物件的邊界框 (x1, y1, x2, y2)
-            x1, y1, x2, y2 = result.xyxy[0].int().tolist()
-            cropped_img = img_rgb[y1:y2, x1:x2]
-            resized_img = cv2.resize(cropped_img, (1000, 250), interpolation=cv2.INTER_CUBIC)
-            cv2.imshow("Cropped Image", resized_img)
-            # 使用 Pillow 轉換為圖片格式進行 OCR
-            pil_img = Image.fromarray(resized_img)
-            text = pytesseract.image_to_string(pil_img, lang="eng")
-            clean_text = add_dict(text)
-            # 這裡您可以選擇繪製檢測框，繪製過程視需要而定
-            img_rgb = cv2.rectangle(img_rgb, (x1, y1), (x2, y2), (0, 255, 0), 2)
-            cv2.putText(
-                img_rgb, clean_text, (x1, y1 - 10),
-                cv2.FONT_HERSHEY_SIMPLEX, 0.9,
-                (0, 255, 0), 2
-            )
-
-        # 顯示包含檢測框的圖像
-        cv2.imshow("YOLOv8 Detection", img_rgb)
-        
-        # 按 'q' 鍵退出
-        if cv2.waitKey(1) & 0xFF == ord("q"):
-            break
-
-    cv2.destroyAllWindows()
 
 
+class Identify:
+    def __init__(self):
+        rospy.init_node('license_plate_recognition', anonymous=True)
+        self.image_pub = rospy.Publisher('/camera', Image, queue_size=20)  # 最新20 筆影像
+        self.bridge = CvBridge()
+        # 車牌辨識模型
+        self.model = YOLO("best.pt")
+        self.cap = cv2.VideoCapture(0)  # 開鏡頭
+        if not self.cap.isOpened():
+            rospy.logerr("error")
+            exit()
 
-if __name__ == "__main__":
+    # Tesseract 文字辨識
+    def Tesseract(self, roi):
+        gray_roi = cv2.cvtColor(roi, cv2.COLOR_BGR2GRAY)
+        _, threshold_roi = cv2.threshold(gray_roi, 128, 255, cv2.THRESH_BINARY)  # 2分去雜質小於128為黑色 其他為白背景
+        custom_config = r'--oem 3 --psm 7'  # 最佳OCR 引擎、 偵測單行
+        text = pytesseract.image_to_string(threshold_roi, config=custom_config)
+        out = re.sub(r'[^A-Z0-9-|]', '', text)  # 文字處裡 避免特殊符號
+        find=0 
+        if re.match(r'^[A-Z0-9|].*[A-Z0-9|]$', out):
+            my_dict.append(out)
+            find = my_dict.count(out)
+        if find > 1:  # 提高正確率
+            return out.strip()
+        else :
+            return " "
+            
+    def start(self):
+        rate = rospy.Rate(20)  # 20 Hz / sec
+        while not rospy.is_shutdown():
+            ret, frame = self.cap.read()
+            if ret:
+                # 進行車牌偵測
+                results = self.model.predict(source=frame, conf=0.5, verbose=False)
+                plates = []  # 儲檢測到的車牌框線位置
 
-     detect_and_display()
+                for result in results[0].boxes:
+                    x1, y1, x2, y2 = result.xyxy[0].int().tolist()
+                    plates.append([x1, y1, x2 - x1, y2 - y1])  # 存儲車牌位置 (x1, y1, 寬度, 高度)
+
+                for plate in plates:
+                    x1, y1, w, h = plate
+                    roi = frame[y1:y1 + h, x1:x1 + w]  # 抓取車牌區域
+                    plate_text = self.Tesseract(roi)  # 文字辨識
+                    cv2.rectangle(frame, (x1, y1), (x1 + w, y1 + h), (0, 255, 0), 2)  # 繪製矩形框
+                    cv2.putText(frame, plate_text, (x1, y1 - 10), cv2.FONT_HERSHEY_SIMPLEX, 0.9, (0, 255, 0), 2)
+                    rospy.loginfo(f"Detected License Plate: {plate_text}")
+
+                # 將影像轉為 ROS 訊息發佈
+                ros_image = self.bridge.cv2_to_imgmsg(frame, "bgr8")
+                self.image_pub.publish(ros_image)
+                cv2.imshow("License Plate Recognition", frame)
+                if cv2.waitKey(1) & 0xFF == ord('q'):
+                    break
+
+            rate.sleep()
+
+
+if __name__ == '__main__':
+    try:
+        node = Identify()
+        node.start()
+    except rospy.ROSInterruptException:
+        rospy.loginfo("License Plate Recognition Node Stopped.")
